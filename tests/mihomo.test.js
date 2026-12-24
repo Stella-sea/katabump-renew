@@ -44,6 +44,12 @@ function tests() {
     assert.throws(() => buildRuntimeConfig('proxies: []'), /no named proxies/);
     assert.throws(() => buildRuntimeConfig('not: [valid'), /YAML is invalid/);
 
+    const compact = 'proxies:   - name: compact-node     type: vless     server: example.com     port: 443     uuid: 00000000-0000-0000-0000-000000000000     network: tcp     tls: true     reality-opts:       public-key: public-key-value       short-id: 1234abcd     client-fingerprint: chrome';
+    const compactResult = buildRuntimeConfig(compact);
+    assert.deepStrictEqual(compactResult.proxyNames, ['compact-node']);
+    assert.strictEqual(compactResult.config.proxies[0]['reality-opts']['public-key'], 'public-key-value');
+    assert.strictEqual(compactResult.config.proxies[0]['reality-opts']['short-id'], '1234abcd');
+
     console.log('[mihomo tests] all tests passed');
 }
 
