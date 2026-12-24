@@ -120,6 +120,18 @@ function isRealProxyNetworkFailure(attempt) {
     );
 }
 
+function isProxyRetryFallbackCandidate(attempt) {
+    return Boolean(
+        isRealProxyNetworkFailure(attempt) ||
+        (
+            attempt &&
+            attempt.proxy !== 'direct' &&
+            attempt.code === EXIT_CODE.PROXY_RETRY &&
+            attempt.status === 'login_captcha_required'
+        )
+    );
+}
+
 function makeAttemptRecord(attempt, parsed, childResult) {
     const actionResult = childResult.actionResult || {};
     const code = Number.isInteger(actionResult.exitCode) ? actionResult.exitCode : childResult.code;
@@ -145,6 +157,12 @@ function buildFinalSummary(finalCode, finalResult, attempts, maxAttempts = attem
             .filter(attempt => attempt.proxy !== 'direct')
             .map(attempt => attempt.proxy)
     ).size;
+    const proxyChallengeFailed = attempts.some(
+        attempt => attempt.proxy !== 'direct' && attempt.status === 'login_captcha_required'
+    );
+    const proxyNetworkFailed = attempts.some(
+        attempt => attempt.proxy !== 'direct' && attempt.status === 'proxy_retry'
+    );
     const directFallbackAttempted = Boolean(directFallbackRecord);
     let status = actionResult.status || actionStatusFromCode(finalCode);
     if (finalCode === EXIT_CODE.NO_PROXY_AVAILABLE) status = 'no_proxy_available';
@@ -177,7 +195,12 @@ function buildFinalSummary(finalCode, finalResult, attempts, maxAttempts = attem
             : false,
         totalAttempts: attempts.length,
         accounts,
-        counts
+        counts,
+        proxyFailureType: proxyChallengeFailed
+            ? 'turnstile_challenge'
+            : proxyNetworkFailed
+                ? 'proxy_network'
+                : null
     };
 }
 
@@ -202,6 +225,11 @@ function formatFinalNotification(summary) {
         lines.push(`直连 fallback：${summary.directFallbackSucceeded ? '已执行' : '失败'}`);
     } else if (summary.proxyAttempts === 0 && summary.totalAttempts > 0) {
         lines.push('运行模式：直连');
+    }
+    if (summary.proxyFailureType === 'turnstile_challenge') {
+        lines.push('代理阶段：Cloudflare Turnstile 挑战失败');
+    } else if (summary.proxyFailureType === 'proxy_network') {
+        lines.push('代理阶段：代理网络故障');
     }
     if (summary.accounts.length > 0) {
         lines.push(`账号总数：${summary.accounts.length}`);
@@ -759,10 +787,10 @@ async function runProxyWorkflow(attempts) {
         !directFallbackAttempted &&
         candidates.length === 0 &&
         attempts.length > 0 &&
-        attempts.every(isRealProxyNetworkFailure)
+        attempts.every(isProxyRetryFallbackCandidate)
     ) {
         directFallbackAttempted = true;
-        console.log('[proxy-runner] 所有代理网络故障，启用直连 fallback');
+        console.log('[proxy-runner] 代理候选已耗尽，启用直连 fallback');
 
         const directResult = await runActionRenew(null, attempts.length + 1);
         const directRecord = makeAttemptRecord(attempts.length + 1, null, directResult);
@@ -821,6 +849,7 @@ module.exports = {
     parsePositiveNumber,
     normalizeFinalCode,
     isRealProxyNetworkFailure,
+    isProxyRetryFallbackCandidate,
     getMaxProxyAttempts,
     buildProxyCandidateQueue,
     calculateCooldownUntil,

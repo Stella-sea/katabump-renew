@@ -220,6 +220,11 @@ function tests() {
     }));
     assert.strictEqual(mod.isRealProxyNetworkFailure(proxyFailureAttempts[0]), true);
     assert.strictEqual(mod.isRealProxyNetworkFailure({ ...proxyFailureAttempts[0], status: 'login_captcha_required' }), false);
+    assert.strictEqual(mod.isProxyRetryFallbackCandidate(proxyFailureAttempts[0]), true);
+    assert.strictEqual(
+        mod.isProxyRetryFallbackCandidate({ ...proxyFailureAttempts[0], status: 'login_captcha_required' }),
+        true
+    );
     const directNotReady = {
         attempt: 11,
         proxy: 'direct',
