@@ -59,6 +59,25 @@ jobs:
         npm ci
         npx playwright install-deps chrome
 
+    - name: Install Mihomo
+      env:
+        MIHOMO_CONFIG: ${{ secrets.MIHOMO_CONFIG }}
+        MIHOMO_VERSION: v1.19.34
+      run: |
+        if [ -z "${MIHOMO_CONFIG:-}" ]; then
+          echo "MIHOMO_CONFIG is empty; Mihomo integration is disabled."
+          exit 0
+        fi
+
+        asset="mihomo-linux-amd64-v1-${MIHOMO_VERSION}.gz"
+        url="https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/${asset}"
+        echo "Downloading pinned Mihomo ${MIHOMO_VERSION}..."
+        curl -fsSL --retry 3 --retry-delay 3 --retry-all-errors \
+          --connect-timeout 15 --max-time 120 "$url" \
+          | gzip -dc > "$RUNNER_TEMP/mihomo"
+        chmod 700 "$RUNNER_TEMP/mihomo"
+        echo "MIHOMO_BINARY_PATH=$RUNNER_TEMP/mihomo" >> "$GITHUB_ENV"
+
     - name: Restore proxy cooldown cache
       uses: actions/cache/restore@v4
       with:
@@ -94,6 +113,10 @@ jobs:
         USERS_JSON: ${{ secrets.USERS_JSON }}
         TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        MIHOMO_CONFIG: ${{ secrets.MIHOMO_CONFIG }}
+        MIHOMO_PROXY_GROUP: KATABUMP
+        MIHOMO_HTTP_PORT: 17890
+        MIHOMO_CONTROLLER: 127.0.0.1:19090
       run: |
         xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" node proxy_runner.js
 

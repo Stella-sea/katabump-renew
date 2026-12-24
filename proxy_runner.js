@@ -11,6 +11,7 @@ const {
     DEFAULT_GRACEFUL_TERMINATION_MS
 } = require('./lib/runtime_helpers');
 const { sendTelegramNotification } = require('./lib/telegram');
+const { MihomoController } = require('./lib/mihomo');
 
 const ACTION_TIMEOUT_MINUTES = normalizeTimeoutMinutes(process.env.ACTION_TIMEOUT_MINUTES);
 const ACTION_TIMEOUT_MS = ACTION_TIMEOUT_MINUTES * 60 * 1000;
@@ -137,7 +138,7 @@ function makeAttemptRecord(attempt, parsed, childResult) {
     const code = Number.isInteger(actionResult.exitCode) ? actionResult.exitCode : childResult.code;
     return {
         attempt,
-        proxy: parsed ? safeProxyId(parsed) : 'direct',
+        proxy: parsed ? candidateId(parsed) : 'direct',
         code,
         status: actionResult.status || actionStatusFromCode(code),
         message: actionResult.message || childResult.error?.message || (childResult.timedOut ? 'action_renew.js timed out' : ''),
@@ -471,6 +472,18 @@ function buildChildEnv(parsed, baseEnv) {
     return env;
 }
 
+function candidateId(candidate) {
+    if (!candidate) return 'direct';
+    if (candidate.kind === 'mihomo') return `mihomo:${candidate.name}`;
+    return safeProxyId(candidate);
+}
+
+function candidateKey(candidate) {
+    return candidate && candidate.kind === 'mihomo'
+        ? `mihomo:${candidate.name}`
+        : proxyKey(candidate);
+}
+
 function maskProxyUrl(proxyUrl) {
     try {
         const u = new URL(proxyUrl);
@@ -574,7 +587,33 @@ function buildProxyCandidateQueue(proxies, cooldowns, attemptedProxyKeys = new S
 // ============================================================
 //  运行子进程
 // ============================================================
-async function runActionRenew(parsed, attempt = 1) {
+async function runActionRenew(candidate, attempt = 1, mihomo = null) {
+    let parsed = candidate && candidate.kind === 'webshare' ? candidate.parsed : candidate;
+    if (candidate && candidate.kind === 'mihomo') {
+        try {
+            await mihomo.select(candidate.name);
+        } catch (error) {
+            console.error(`[proxy-runner] Mihomo 节点切换失败（${candidateId(candidate)}）: ${error.message}`);
+            return {
+                code: EXIT_CODE.PROXY_RETRY,
+                timedOut: false,
+                actionResult: {
+                    exitCode: EXIT_CODE.PROXY_RETRY,
+                    status: 'proxy_retry',
+                    message: `Mihomo node selection failed: ${error.message}`,
+                    accounts: []
+                }
+            };
+        }
+        parsed = {
+            valid: true,
+            ip: '127.0.0.1',
+            port: String(mihomo.httpPort),
+            username: '',
+            password: ''
+        };
+    }
+
     const env = buildChildEnv(parsed, process.env);
     if (!env) {
         console.error('[proxy-runner] 当前代理格式无效，不静默直连');
@@ -584,7 +623,7 @@ async function runActionRenew(parsed, attempt = 1) {
     if (parsed === null) {
         console.log('[proxy-runner] 无代理模式，已清除 HTTP_PROXY / HTTPS_PROXY');
     } else {
-        console.log(`[proxy-runner] 设置 HTTP_PROXY=${safeProxyId(parsed)}`);
+        console.log(`[proxy-runner] 设置 HTTP_PROXY=${candidateId(candidate)}`);
         const proxyUrl = buildHttpProxy(parsed);
         console.log(`[proxy-runner] 代理地址: ${maskProxyUrl(proxyUrl)}`);
         emitGithubMask(proxyUrl);
@@ -624,7 +663,7 @@ async function runActionRenew(parsed, attempt = 1) {
 // ============================================================
 //  主流程
 // ============================================================
-async function runProxyWorkflow(attempts) {
+async function runProxyWorkflow(attempts, mihomo = new MihomoController()) {
     console.log(`[proxy-runner] 启动代理轮换控制器`);
     console.log(`[proxy-runner] 代理冷却 ${CONFIG.COOLDOWN_HOURS}h`);
     console.log(`[proxy-runner] 退出码映射: SUCCESS=0 FATAL=1 PROXY_RETRY=42 NOT_READY=3 ALREADY_RENEWED=4 LOGIN_FAILED=5 NO_PROXY_AVAILABLE=6 RENEW_CAPTCHA_FAILED=43`);
@@ -634,18 +673,38 @@ async function runProxyWorkflow(attempts) {
     const proxies = proxyResult.valid;
     let cooldowns = loadCooldowns();
     removeExpiredCooldowns(cooldowns);
+    let mihomoCandidates = [];
+    if (mihomo.enabled) {
+        try {
+            const names = await mihomo.start();
+            mihomoCandidates = names.map(name => ({ kind: 'mihomo', name }));
+        } catch (error) {
+            console.error('[proxy-runner] Mihomo 启动失败:', error.message);
+            return finalizeWorkflow(EXIT_CODE.FATAL, {
+                status: 'error',
+                message: `Mihomo startup failed: ${error.message}`,
+                accounts: []
+            }, attempts, 0);
+        }
+    }
 
     const attemptedProxyKeys = new Set();
-    const candidates = buildProxyCandidateQueue(proxies, cooldowns, attemptedProxyKeys);
-    const maxAttempts = proxies.length > 0
+    const webshareCandidates = buildProxyCandidateQueue(proxies, cooldowns, attemptedProxyKeys)
+        .map(parsed => ({ kind: 'webshare', parsed }));
+    const candidates = [
+        ...mihomoCandidates
+            .filter(candidate => !cooldowns[candidateKey(candidate)] || cooldowns[candidateKey(candidate)].until <= Math.floor(Date.now() / 1000)),
+        ...webshareCandidates
+    ];
+    const maxAttempts = candidates.length > 0
         ? getMaxProxyAttempts(candidates.length)
         : 0;
-    console.log(`[proxy-runner] 有效代理 ${proxies.length} 条，冷却后候选 ${candidates.length} 条，本轮最多检查 ${maxAttempts} 条`);
+    console.log(`[proxy-runner] Mihomo 候选 ${mihomoCandidates.length} 条，Webshare 候选 ${webshareCandidates.length} 条，本轮最多检查 ${maxAttempts} 条`);
 
     let directFallbackAttempted = false;
 
-    if (!proxyResult.configured) {
-        const directResult = await runActionRenew(null, 1);
+    if (!proxyResult.configured && mihomoCandidates.length === 0) {
+        const directResult = await runActionRenew(null, 1, mihomo);
         const directRecord = makeAttemptRecord(1, null, directResult);
         attempts.push(directRecord);
         return finalizeWorkflow(
@@ -656,7 +715,7 @@ async function runProxyWorkflow(attempts) {
         );
     }
 
-    if (proxyResult.configured && proxies.length === 0) {
+    if (proxyResult.configured && proxies.length === 0 && mihomoCandidates.length === 0) {
         console.log('[proxy-runner] proxies.txt 存在但无有效代理，禁止静默直连');
         return finalizeWorkflow(EXIT_CODE.NO_PROXY_AVAILABLE, {
             status: 'no_proxy_available',
@@ -665,7 +724,7 @@ async function runProxyWorkflow(attempts) {
         }, attempts, maxAttempts);
     }
 
-    if (proxies.length > 0 && candidates.length === 0) {
+    if (candidates.length === 0) {
         console.log('[proxy-runner] 所有有效代理当前均在冷却中，本轮停止');
         return finalizeWorkflow(EXIT_CODE.NO_PROXY_AVAILABLE, {
             status: 'no_proxy_available',
@@ -680,10 +739,10 @@ async function runProxyWorkflow(attempts) {
         // 1) 选代理
         let selection = null;
 
-        if (proxies.length > 0) {
+        if (candidates.length > 0) {
             while (candidates.length > 0) {
                 const candidate = candidates.shift();
-                const key = proxyKey(candidate);
+                const key = candidateKey(candidate);
                 if (attemptedProxyKeys.has(key)) continue;
                 attemptedProxyKeys.add(key);
                 selection = candidate;
@@ -698,7 +757,7 @@ async function runProxyWorkflow(attempts) {
                 }, attempts, maxAttempts);
             }
         } else {
-            console.log('[proxy-runner] 未配置 proxies.txt，无代理直连');
+            console.log('[proxy-runner] 未配置代理候选，无代理直连');
         }
 
         // 2) 跑业务脚本；子进程由 action_renew.js 自己管理 BrowserContext/Browser 生命周期。
@@ -709,9 +768,16 @@ async function runProxyWorkflow(attempts) {
         let renewCaptchaRetries = 0;
         while (true) {
             const actionAttempt = attempts.length + 1;
-            result = await runActionRenew(selection || null, actionAttempt);
+            result = await runActionRenew(selection || null, actionAttempt, mihomo);
             code = result.code;
-            attemptRecord = makeAttemptRecord(actionAttempt, selection, result);
+            attemptRecord = makeAttemptRecord(
+                actionAttempt,
+                selection && selection.kind === 'webshare' ? selection.parsed : selection,
+                result
+            );
+            if (selection && selection.kind === 'mihomo') {
+                attemptRecord.proxy = candidateId(selection);
+            }
             attempts.push(attemptRecord);
 
             if (
@@ -754,8 +820,7 @@ async function runProxyWorkflow(attempts) {
         }
 
         if (code === EXIT_CODE.PROXY_RETRY && selection) {
-            const parsed = selection;
-            const key = proxyKey(parsed);
+            const key = candidateKey(selection);
             addCooldown(cooldowns, key, 'proxy_retry_from_action_renew');
             cooldowns = loadCooldowns();
             console.log(`[proxy-runner] 选择下一个代理`);
@@ -785,7 +850,7 @@ async function runProxyWorkflow(attempts) {
 
     if (
         !directFallbackAttempted &&
-        candidates.length === 0 &&
+        (candidates.length === 0 || attempts.length >= maxAttempts) &&
         attempts.length > 0 &&
         attempts.every(isProxyRetryFallbackCandidate)
     ) {
@@ -815,8 +880,9 @@ async function runProxyWorkflow(attempts) {
 
 async function main() {
     const attempts = [];
+    const mihomo = new MihomoController();
     try {
-        return await runProxyWorkflow(attempts);
+        return await runProxyWorkflow(attempts, mihomo);
     } catch (error) {
         console.error('[proxy-runner] 主流程异常:', error.message);
         return finalizeWorkflow(EXIT_CODE.FATAL, {
@@ -824,6 +890,8 @@ async function main() {
             message: error.message,
             accounts: []
         }, attempts, attempts.length);
+    } finally {
+        await mihomo.stop();
     }
 }
 
