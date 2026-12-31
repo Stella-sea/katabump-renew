@@ -2,6 +2,7 @@ const assert = require('assert');
 const { execFileSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
+const axios = require('axios');
 
 function runCheck() {
     execFileSync(process.execPath, ['--check', '../proxy_runner.js'], { cwd: __dirname, stdio: 'pipe' });
@@ -14,7 +15,7 @@ function safeRequire() {
     return require(proxyPath);
 }
 
-function tests() {
+async function tests() {
     const mod = safeRequire();
     assert.strictEqual(typeof mod.parseProxyLine, 'function');
     assert.strictEqual(typeof mod.buildHttpProxy, 'function');
@@ -220,44 +221,9 @@ function tests() {
     }));
     assert.strictEqual(mod.isRealProxyNetworkFailure(proxyFailureAttempts[0]), true);
     assert.strictEqual(mod.isRealProxyNetworkFailure({ ...proxyFailureAttempts[0], status: 'login_captcha_required' }), false);
-    assert.strictEqual(mod.isProxyRetryFallbackCandidate(proxyFailureAttempts[0]), true);
-    assert.strictEqual(
-        mod.isProxyRetryFallbackCandidate({ ...proxyFailureAttempts[0], status: 'login_captcha_required' }),
-        true
-    );
-    const directNotReady = {
-        attempt: 11,
-        proxy: 'direct',
-        directFallback: true,
-        code: 3,
-        status: 'not_ready',
-        message: 'not ready',
-        screenshotPath: 'screenshots/direct-not-ready.png',
-        accounts: [{ status: 'not_ready' }]
-    };
-    const directSummary = mod.buildFinalSummary(0, directNotReady, [...proxyFailureAttempts, directNotReady], 10);
-    const directMessage = mod.formatFinalNotification(directSummary);
-    assert.strictEqual(directSummary.proxyAttempts, 10);
-    assert.strictEqual(directSummary.directFallbackAttempted, true);
-    assert.strictEqual(directSummary.totalAttempts, 11);
-    assert.ok(directMessage.includes('代理尝试：10/10'));
-    assert.ok(directMessage.includes('直连 fallback：已执行'));
-    assert.ok(!directMessage.includes('11/10'));
-
-    const directFailure = { ...directNotReady, code: 1, status: 'error', message: 'direct failed' };
-    const directFailureSummary = mod.buildFinalSummary(1, directFailure, [...proxyFailureAttempts, directFailure], 10);
-    assert.ok(mod.formatFinalNotification(directFailureSummary).includes('直连 fallback：失败'));
-
-    const exhaustedAttempts = [
-        retryAttempt,
-        { ...retryAttempt, attempt: 2, screenshotPath: 'screenshots/retry-2.png' },
-        { ...retryAttempt, attempt: 3, screenshotPath: 'screenshots/retry-3.png' },
-        { ...retryAttempt, attempt: 4, screenshotPath: 'screenshots/retry-4.png' },
-        { ...retryAttempt, attempt: 5, screenshotPath: 'screenshots/retry-5.png' }
-    ];
-    const exhaustedSummary = mod.buildFinalSummary(1, exhaustedAttempts[exhaustedAttempts.length - 1], exhaustedAttempts);
-    assert.strictEqual(exhaustedSummary.status, 'proxy_exhausted');
-    assert.strictEqual(exhaustedSummary.screenshotPath, 'screenshots/retry-5.png');
+    const challengeSummary = mod.buildFinalSummary(42, retryAttempt, [retryAttempt]);
+    assert.strictEqual(challengeSummary.status, 'login_captcha_required');
+    assert.ok(mod.formatFinalNotification(challengeSummary).includes('https://dashboard.katabump.com/'));
 
     const fatalSummary = mod.buildFinalSummary(1, {
         code: 1,
@@ -309,6 +275,11 @@ function tests() {
         mod.parseProxyLine('5.5.5.5:8080:user:pass')
     ], restoredCooldowns);
     assert.deepStrictEqual(restoredQueue.map(item => mod.proxyKey(item)), ['5.5.5.5:8080']);
+    const webshareAttempt = mod.makeAttemptRecord(1, {
+        kind: 'webshare', parsed: mod.parseProxyLine('4.4.4.4:8080:user:pass')
+    }, { code: 42 });
+    assert.strictEqual(webshareAttempt.proxy, '4.4.4.4:8080');
+    assert.strictEqual(mod.isRealProxyNetworkFailure(webshareAttempt), false);
 
     // 缓存恢复后仍按冷却状态过滤，而不是把已冷却代理重新放回随机池。
     const originalExistsSync = fs.existsSync;
@@ -320,6 +291,37 @@ function tests() {
     } finally {
         fs.existsSync = originalExistsSync;
         fs.readFileSync = originalReadFileSync;
+    }
+
+    const originalHead = axios.head;
+    const originalWarn = console.warn;
+    const probeCalls = [];
+    const warnings = [];
+    fs.existsSync = target => ['proxies.txt', 'proxy-cooldown.json'].includes(path.basename(target));
+    fs.readFileSync = target => path.basename(target) === 'proxies.txt'
+        ? '4.4.4.4:8080:user:pass\n'
+        : JSON.stringify(restoredCooldowns);
+    axios.head = async (url, options) => {
+        probeCalls.push({ url, options });
+        return { status: 302 };
+    };
+    console.warn = message => warnings.push(message);
+    try {
+        assert.strictEqual(await mod.runProxyWorkflow([], { enabled: false }), 6);
+        assert.strictEqual(probeCalls.length, 1);
+        assert.strictEqual(probeCalls[0].url, 'https://dashboard.katabump.com/');
+        assert.strictEqual(probeCalls[0].options.proxy, false);
+        assert.strictEqual(probeCalls[0].options.maxRedirects, 0);
+        assert.ok(warnings.some(message => message.includes('直连可达（HTTP 302）') && message.includes('本轮未续期')));
+
+        axios.head = async () => { throw Object.assign(new Error('DNS error'), { code: 'ENOTFOUND' }); };
+        assert.strictEqual(await mod.runProxyWorkflow([], { enabled: false }), 6);
+        assert.ok(warnings.some(message => message.includes('直连失败（ENOTFOUND）')));
+    } finally {
+        fs.existsSync = originalExistsSync;
+        fs.readFileSync = originalReadFileSync;
+        axios.head = originalHead;
+        console.warn = originalWarn;
     }
 
     // 10 条有效代理应在一个候选队列中完整遍历且不重复。
@@ -435,10 +437,12 @@ function tests() {
     console.log('[proxy-runner tests] all tests passed');
 }
 
-try {
+async function main() {
     runCheck();
-    tests();
-} catch (e) {
+    await tests();
+}
+
+main().catch(e => {
     console.error('[proxy-runner tests] failed:', e.message);
     process.exit(1);
-}
+});

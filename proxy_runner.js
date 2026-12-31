@@ -17,15 +17,11 @@ const ACTION_TIMEOUT_MINUTES = normalizeTimeoutMinutes(process.env.ACTION_TIMEOU
 const ACTION_TIMEOUT_MS = ACTION_TIMEOUT_MINUTES * 60 * 1000;
 const TG_BOT_TOKEN = process.env.TG_BOT_TOKEN;
 const TG_CHAT_ID = process.env.TG_CHAT_ID;
+const DASHBOARD_URL = 'https://dashboard.katabump.com/';
 
 function parsePositiveNumber(value, fallback) {
     const parsed = Number(value);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
-
-function parseNonNegativeNumber(value, fallback) {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
 const PROXY_COOLDOWN_HOURS = parsePositiveNumber(
@@ -36,17 +32,12 @@ const CONFIGURED_MAX_PROXY_SWITCHES = parsePositiveNumber(
     process.env.MAX_PROXY_SWITCHES,
     null
 );
-const MAX_RENEW_CAPTCHA_RETRIES = Math.floor(parseNonNegativeNumber(
-    process.env.MAX_RENEW_CAPTCHA_RETRIES,
-    1
-));
-
 // --- 退出码（与 action_renew.js 完全一致） ---
 const EXIT_CODE = {
     SUCCESS: 0,
     FATAL: 1,
-    PROXY_RETRY: 42,       // 只有这个码才触发代理轮换
-    RENEW_CAPTCHA_FAILED: 43, // Renew ALTCHA 失败：同代理重试后可切换代理
+    PROXY_RETRY: 42,
+    RENEW_CAPTCHA_FAILED: 43,
     NOT_READY: 3,
     ALREADY_RENEWED: 4,
     LOGIN_FAILED: 5,
@@ -121,18 +112,6 @@ function isRealProxyNetworkFailure(attempt) {
     );
 }
 
-function isProxyRetryFallbackCandidate(attempt) {
-    return Boolean(
-        isRealProxyNetworkFailure(attempt) ||
-        (
-            attempt &&
-            attempt.proxy !== 'direct' &&
-            attempt.code === EXIT_CODE.PROXY_RETRY &&
-            attempt.status === 'login_captcha_required'
-        )
-    );
-}
-
 function makeAttemptRecord(attempt, parsed, childResult) {
     const actionResult = childResult.actionResult || {};
     const code = Number.isInteger(actionResult.exitCode) ? actionResult.exitCode : childResult.code;
@@ -140,7 +119,7 @@ function makeAttemptRecord(attempt, parsed, childResult) {
         attempt,
         proxy: parsed ? candidateId(parsed) : 'direct',
         code,
-        status: actionResult.status || actionStatusFromCode(code),
+        status: actionResult.status || (code === EXIT_CODE.PROXY_RETRY ? 'error' : actionStatusFromCode(code)),
         message: actionResult.message || childResult.error?.message || (childResult.timedOut ? 'action_renew.js timed out' : ''),
         screenshotPath: actionResult.screenshotPath || null,
         htmlPath: actionResult.htmlPath || null,
@@ -152,7 +131,6 @@ function makeAttemptRecord(attempt, parsed, childResult) {
 function buildFinalSummary(finalCode, finalResult, attempts, maxAttempts = attempts.length) {
     const lastAttempt = attempts.length > 0 ? attempts[attempts.length - 1] : null;
     const actionResult = finalResult || lastAttempt || {};
-    const directFallbackRecord = attempts.find(attempt => attempt.directFallback === true) || null;
     const proxyAttempts = new Set(
         attempts
             .filter(attempt => attempt.proxy !== 'direct')
@@ -164,10 +142,9 @@ function buildFinalSummary(finalCode, finalResult, attempts, maxAttempts = attem
     const proxyNetworkFailed = attempts.some(
         attempt => attempt.proxy !== 'direct' && attempt.status === 'proxy_retry'
     );
-    const directFallbackAttempted = Boolean(directFallbackRecord);
     let status = actionResult.status || actionStatusFromCode(finalCode);
     if (finalCode === EXIT_CODE.NO_PROXY_AVAILABLE) status = 'no_proxy_available';
-    if (finalCode === EXIT_CODE.FATAL && attempts.length > 0 && attempts.every(item => item.code === EXIT_CODE.PROXY_RETRY)) {
+    if (finalCode === EXIT_CODE.FATAL && attempts.length > 0 && attempts.every(isRealProxyNetworkFailure)) {
         status = 'proxy_exhausted';
     }
 
@@ -190,10 +167,6 @@ function buildFinalSummary(finalCode, finalResult, attempts, maxAttempts = attem
         attempts,
         maxAttempts,
         proxyAttempts,
-        directFallbackAttempted,
-        directFallbackSucceeded: directFallbackRecord
-            ? ['success', 'not_ready', 'already_renewed'].includes(directFallbackRecord.status)
-            : false,
         totalAttempts: attempts.length,
         accounts,
         counts,
@@ -210,6 +183,7 @@ function formatFinalNotification(summary) {
         success: '✅ KataBump 自动续期完成',
         not_ready: '⏳ KataBump 本轮暂不可续期',
         already_renewed: 'ℹ️ KataBump 已续期或无需重复续期',
+        login_captcha_required: '⚠️ KataBump 登录需要人工验证',
         captcha_required: '⚠️ KataBump 续期验证码阻断',
         login_failed: '❌ KataBump 登录失败',
         no_proxy_available: '❌ KataBump 无可用代理',
@@ -222,9 +196,7 @@ function formatFinalNotification(summary) {
         '',
         `代理尝试：${summary.proxyAttempts}/${summary.maxAttempts}`
     ];
-    if (summary.directFallbackAttempted) {
-        lines.push(`直连 fallback：${summary.directFallbackSucceeded ? '已执行' : '失败'}`);
-    } else if (summary.proxyAttempts === 0 && summary.totalAttempts > 0) {
+    if (summary.proxyAttempts === 0 && summary.totalAttempts > 0) {
         lines.push('运行模式：直连');
     }
     if (summary.proxyFailureType === 'turnstile_challenge') {
@@ -240,6 +212,9 @@ function formatFinalNotification(summary) {
     }
     lines.push(`最终状态：${summary.status}`);
     if (summary.message) lines.push(`原因：${summary.message}`);
+    if (summary.status === 'login_captcha_required' || summary.status === 'captcha_required') {
+        lines.push(`请打开 ${DASHBOARD_URL} 进行人工验证。`);
+    }
     return lines.join('\n');
 }
 
@@ -267,6 +242,9 @@ async function sendFinalTelegram(summary) {
 
 async function finalizeWorkflow(finalCode, finalResult, attempts, maxAttempts) {
     const summary = buildFinalSummary(finalCode, finalResult, attempts, maxAttempts);
+    if (summary.status === 'login_captcha_required' || summary.status === 'captcha_required') {
+        console.warn(`[proxy-runner] 需要人工验证，请打开 ${DASHBOARD_URL}`);
+    }
     await sendFinalTelegram(summary);
     return finalCode;
 }
@@ -475,13 +453,13 @@ function buildChildEnv(parsed, baseEnv) {
 function candidateId(candidate) {
     if (!candidate) return 'direct';
     if (candidate.kind === 'mihomo') return `mihomo:${candidate.name}`;
-    return safeProxyId(candidate);
+    return safeProxyId(candidate.kind === 'webshare' ? candidate.parsed : candidate);
 }
 
 function candidateKey(candidate) {
     return candidate && candidate.kind === 'mihomo'
         ? `mihomo:${candidate.name}`
-        : proxyKey(candidate);
+        : proxyKey(candidate.kind === 'webshare' ? candidate.parsed : candidate);
 }
 
 function maskProxyUrl(proxyUrl) {
@@ -663,15 +641,35 @@ async function runActionRenew(candidate, attempt = 1, mihomo = null) {
 // ============================================================
 //  主流程
 // ============================================================
+async function reportDirectConnectivity() {
+    let result;
+    try {
+        const response = await axios.head(DASHBOARD_URL, {
+            proxy: false,
+            signal: AbortSignal.timeout(10000),
+            maxRedirects: 0,
+            validateStatus: () => true
+        });
+        result = response.status >= 200 && response.status < 400
+            ? `直连可达（HTTP ${response.status}）`
+            : `直连收到 HTTP ${response.status}`;
+    } catch (error) {
+        result = `直连失败（${error.code || '网络错误'}）`;
+    }
+
+    const message = `${result}。本轮未续期，请打开 ${DASHBOARD_URL} 确认到期时间并手动处理。`;
+    console.warn(`[proxy-runner] ${message}`);
+    return message;
+}
+
 async function runProxyWorkflow(attempts, mihomo = new MihomoController()) {
     console.log(`[proxy-runner] 启动代理轮换控制器`);
     console.log(`[proxy-runner] 代理冷却 ${CONFIG.COOLDOWN_HOURS}h`);
     console.log(`[proxy-runner] 退出码映射: SUCCESS=0 FATAL=1 PROXY_RETRY=42 NOT_READY=3 ALREADY_RENEWED=4 LOGIN_FAILED=5 NO_PROXY_AVAILABLE=6 RENEW_CAPTCHA_FAILED=43`);
-    console.log(`[proxy-runner] 续期验证码失败最多自动重试 ${MAX_RENEW_CAPTCHA_RETRIES} 次`);
 
     const proxyResult = loadProxies();
     const proxies = proxyResult.valid;
-    let cooldowns = loadCooldowns();
+    const cooldowns = loadCooldowns();
     removeExpiredCooldowns(cooldowns);
     let mihomoCandidates = [];
     if (mihomo.enabled) {
@@ -688,8 +686,7 @@ async function runProxyWorkflow(attempts, mihomo = new MihomoController()) {
         }
     }
 
-    const attemptedProxyKeys = new Set();
-    const webshareCandidates = buildProxyCandidateQueue(proxies, cooldowns, attemptedProxyKeys)
+    const webshareCandidates = buildProxyCandidateQueue(proxies, cooldowns)
         .map(parsed => ({ kind: 'webshare', parsed }));
     const candidates = [
         ...mihomoCandidates
@@ -700,8 +697,6 @@ async function runProxyWorkflow(attempts, mihomo = new MihomoController()) {
         ? getMaxProxyAttempts(candidates.length)
         : 0;
     console.log(`[proxy-runner] Mihomo 候选 ${mihomoCandidates.length} 条，Webshare 候选 ${webshareCandidates.length} 条，本轮最多检查 ${maxAttempts} 条`);
-
-    let directFallbackAttempted = false;
 
     if (!proxyResult.configured && mihomoCandidates.length === 0) {
         const directResult = await runActionRenew(null, 1, mihomo);
@@ -724,90 +719,13 @@ async function runProxyWorkflow(attempts, mihomo = new MihomoController()) {
         }, attempts, maxAttempts);
     }
 
-    if (candidates.length === 0) {
-        console.log('[proxy-runner] 所有有效代理当前均在冷却中，本轮停止');
-        return finalizeWorkflow(EXIT_CODE.NO_PROXY_AVAILABLE, {
-            status: 'no_proxy_available',
-            message: 'All valid proxies are currently cooling down',
-            accounts: []
-        }, attempts, maxAttempts);
-    }
-
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         console.log(`\n[proxy-runner] ===== 代理尝试 ${attempt}/${maxAttempts} =====`);
-
-        // 1) 选代理
-        let selection = null;
-
-        if (candidates.length > 0) {
-            while (candidates.length > 0) {
-                const candidate = candidates.shift();
-                const key = candidateKey(candidate);
-                if (attemptedProxyKeys.has(key)) continue;
-                attemptedProxyKeys.add(key);
-                selection = candidate;
-                break;
-            }
-            if (!selection) {
-                console.log('[proxy-runner] 无可选代理（全部冷却中），本轮停止，不清空冷却名单');
-                return finalizeWorkflow(EXIT_CODE.NO_PROXY_AVAILABLE, {
-                    status: 'no_proxy_available',
-                    message: 'No proxy is currently available',
-                    accounts: []
-                }, attempts, maxAttempts);
-            }
-        } else {
-            console.log('[proxy-runner] 未配置代理候选，无代理直连');
-        }
-
-        // 2) 跑业务脚本；子进程由 action_renew.js 自己管理 BrowserContext/Browser 生命周期。
-        // Renew ALTCHA checkbox 的瞬时点击失败不应立即通知，先在同一代理下重跑本轮操作。
-        let result;
-        let code;
-        let attemptRecord;
-        let renewCaptchaRetries = 0;
-        while (true) {
-            const actionAttempt = attempts.length + 1;
-            result = await runActionRenew(selection || null, actionAttempt, mihomo);
-            code = result.code;
-            attemptRecord = makeAttemptRecord(
-                actionAttempt,
-                selection && selection.kind === 'webshare' ? selection.parsed : selection,
-                result
-            );
-            if (selection && selection.kind === 'mihomo') {
-                attemptRecord.proxy = candidateId(selection);
-            }
-            attempts.push(attemptRecord);
-
-            if (
-                code === EXIT_CODE.RENEW_CAPTCHA_FAILED &&
-                renewCaptchaRetries < MAX_RENEW_CAPTCHA_RETRIES
-            ) {
-                renewCaptchaRetries += 1;
-                console.log(
-                    `[proxy-runner] 当前代理续期验证码未完成，不发送通知，重新运行操作 ` +
-                    `(${renewCaptchaRetries}/${MAX_RENEW_CAPTCHA_RETRIES})`
-                );
-                continue;
-            }
-            break;
-        }
-
-        // 3) 按退出码决定
-        if (code === EXIT_CODE.RENEW_CAPTCHA_FAILED && selection) {
-            if (candidates.length > 0) {
-                console.log('[proxy-runner] 同一代理重试仍未完成续期验证码，切换下一个代理');
-                continue;
-            }
-            console.log('[proxy-runner] 续期验证码重试仍失败，且已无其他代理可切换');
-            return finalizeWorkflow(
-                EXIT_CODE.RENEW_CAPTCHA_FAILED,
-                result.actionResult || attemptRecord,
-                attempts,
-                maxAttempts
-            );
-        }
+        const selection = candidates[attempt - 1];
+        const result = await runActionRenew(selection, attempt, mihomo);
+        const { code } = result;
+        const attemptRecord = makeAttemptRecord(attempt, selection, result);
+        attempts.push(attemptRecord);
 
         if (NON_RETRYABLE.has(code)) {
             // NOT_READY(3) 和 ALREADY_RENEWED(4) 是正常业务状态，归一为 0 避免 GitHub Actions 显示失败
@@ -819,61 +737,19 @@ async function runProxyWorkflow(attempts, mihomo = new MihomoController()) {
             return finalizeWorkflow(normalizedCode, result.actionResult || attemptRecord, attempts, maxAttempts);
         }
 
-        if (code === EXIT_CODE.PROXY_RETRY && selection) {
+        if (isRealProxyNetworkFailure(attemptRecord)) {
             const key = candidateKey(selection);
-            addCooldown(cooldowns, key, 'proxy_retry_from_action_renew');
-            cooldowns = loadCooldowns();
-            console.log(`[proxy-runner] 选择下一个代理`);
+            addCooldown(cooldowns, key, 'proxy_network_failure');
             continue;
         }
 
-        if (code === EXIT_CODE.FATAL) {
-            console.log(`[proxy-runner] 退出码 1 (FATAL)，非代理问题，停止`);
-            return finalizeWorkflow(EXIT_CODE.FATAL, result.actionResult || attemptRecord, attempts, maxAttempts);
-        }
-
-        // 未知退出码也停止（不是 PROXY_RETRY）
-        console.log(`[proxy-runner] 未知退出码 ${code}，不换代理，停止`);
         return finalizeWorkflow(code, result.actionResult || attemptRecord, attempts, maxAttempts);
     }
 
-    const lastAttempt = attempts[attempts.length - 1];
-    if (lastAttempt && lastAttempt.code === EXIT_CODE.RENEW_CAPTCHA_FAILED) {
-        console.log('[proxy-runner] 已达到代理尝试上限，发送最终验证码失败通知');
-        return finalizeWorkflow(
-            EXIT_CODE.RENEW_CAPTCHA_FAILED,
-            lastAttempt,
-            attempts,
-            maxAttempts
-        );
-    }
-
-    if (
-        !directFallbackAttempted &&
-        (candidates.length === 0 || attempts.length >= maxAttempts) &&
-        attempts.length > 0 &&
-        attempts.every(isProxyRetryFallbackCandidate)
-    ) {
-        directFallbackAttempted = true;
-        console.log('[proxy-runner] 代理候选已耗尽，启用直连 fallback');
-
-        const directResult = await runActionRenew(null, attempts.length + 1);
-        const directRecord = makeAttemptRecord(attempts.length + 1, null, directResult);
-        directRecord.directFallback = true;
-        attempts.push(directRecord);
-
-        return finalizeWorkflow(
-            normalizeFinalCode(directResult.code),
-            directResult.actionResult || directRecord,
-            attempts,
-            maxAttempts
-        );
-    }
-
-    console.log(`[proxy-runner] 已尝试 ${maxAttempts} 个代理，均未成功`);
-    return finalizeWorkflow(EXIT_CODE.FATAL, attempts[attempts.length - 1] || {
-        status: 'proxy_exhausted',
-        message: 'All proxy attempts returned PROXY_RETRY',
+    console.log('[proxy-runner] 没有可用代理，检查面板直连状态');
+    return finalizeWorkflow(EXIT_CODE.NO_PROXY_AVAILABLE, {
+        status: 'no_proxy_available',
+        message: await reportDirectConnectivity(),
         accounts: []
     }, attempts, maxAttempts);
 }
@@ -917,7 +793,7 @@ module.exports = {
     parsePositiveNumber,
     normalizeFinalCode,
     isRealProxyNetworkFailure,
-    isProxyRetryFallbackCandidate,
+    runProxyWorkflow,
     getMaxProxyAttempts,
     buildProxyCandidateQueue,
     calculateCooldownUntil,
