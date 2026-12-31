@@ -50,7 +50,7 @@ This is the easiest way to set it up once and have it run automatically every da
 ### Runtime behavior
 
 - The proxy list is downloaded, parsed and filtered, then an uncooldown proxy is selected and preflighted against the target login URL before Playwright starts.
-- Preflight categories are `target_reachable`, `target_server_error`, `proxy_auth_failed`, `upstream_gateway_error`, and `transport_error`.
+- Preflight categories are `target_reachable`, `target_server_error`, `proxy_auth_failed`, `upstream_gateway_error`, and `transport_error`. When all proxy candidates fail or remain on cooldown, the runner probes KataBump directly; if direct access works, it clears proxy environment variables and continues through the same full renewal flow. It only stops the run when direct access also fails.
 - The default child-process timeout is 25 minutes. `ACTION_TIMEOUT_MINUTES` may adjust it, but it must remain below the 30-minute workflow timeout.
 - A timeout first sends SIGTERM to the process group, waits 12 seconds for cleanup, and then sends SIGKILL if needed. Image-upload failures are logged without changing the renewal result.
 

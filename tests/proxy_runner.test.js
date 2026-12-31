@@ -295,31 +295,71 @@ async function tests() {
 
     const originalHead = axios.head;
     const originalWarn = console.warn;
+    const originalWriteFileSync = fs.writeFileSync;
     const probeCalls = [];
     const warnings = [];
+    const directActionRunner = async (candidate, attempt) => ({
+        code: 0,
+        timedOut: false,
+        actionResult: {
+            exitCode: 0,
+            status: 'success',
+            message: 'direct fallback completed',
+            accounts: [{ status: 'success' }]
+        },
+        candidate,
+        attempt
+    });
     fs.existsSync = target => ['proxies.txt', 'proxy-cooldown.json'].includes(path.basename(target));
     fs.readFileSync = target => path.basename(target) === 'proxies.txt'
         ? '4.4.4.4:8080:user:pass\n'
         : JSON.stringify(restoredCooldowns);
+    fs.writeFileSync = () => {};
     axios.head = async (url, options) => {
         probeCalls.push({ url, options });
         return { status: 302 };
     };
     console.warn = message => warnings.push(message);
     try {
-        assert.strictEqual(await mod.runProxyWorkflow([], { enabled: false }), 6);
+        const directAttempts = [];
+        assert.strictEqual(await mod.runProxyWorkflow(directAttempts, { enabled: false }, directActionRunner), 0);
         assert.strictEqual(probeCalls.length, 1);
         assert.strictEqual(probeCalls[0].url, 'https://dashboard.katabump.com/');
         assert.strictEqual(probeCalls[0].options.proxy, false);
         assert.strictEqual(probeCalls[0].options.maxRedirects, 0);
-        assert.ok(warnings.some(message => message.includes('直连可达（HTTP 302）') && message.includes('本轮未续期')));
+        assert.strictEqual(directAttempts.length, 1);
+        assert.strictEqual(directAttempts[0].proxy, 'direct');
+        assert.strictEqual(directAttempts[0].status, 'success');
 
+        fs.readFileSync = target => path.basename(target) === 'proxies.txt'
+            ? '4.4.4.4:8080:user:pass\n'
+            : '{}';
+        const proxyThenDirectAttempts = [];
+        const proxyThenDirectRunner = async (candidate) => candidate
+            ? {
+                code: 42,
+                timedOut: false,
+                actionResult: { exitCode: 42, status: 'proxy_retry', message: 'proxy unavailable', accounts: [] }
+            }
+            : directActionRunner(candidate, 2);
+        assert.strictEqual(
+            await mod.runProxyWorkflow(proxyThenDirectAttempts, { enabled: false }, proxyThenDirectRunner),
+            0
+        );
+        assert.strictEqual(proxyThenDirectAttempts.length, 2);
+        assert.notStrictEqual(proxyThenDirectAttempts[0].proxy, 'direct');
+        assert.strictEqual(proxyThenDirectAttempts[1].proxy, 'direct');
+
+        fs.readFileSync = target => path.basename(target) === 'proxies.txt'
+            ? 'invalid proxy line\n'
+            : '{}';
         axios.head = async () => { throw Object.assign(new Error('DNS error'), { code: 'ENOTFOUND' }); };
-        assert.strictEqual(await mod.runProxyWorkflow([], { enabled: false }), 6);
+        assert.strictEqual(await mod.runProxyWorkflow([], { enabled: false }, directActionRunner), 6);
         assert.ok(warnings.some(message => message.includes('直连失败（ENOTFOUND）')));
     } finally {
         fs.existsSync = originalExistsSync;
         fs.readFileSync = originalReadFileSync;
+        fs.writeFileSync = originalWriteFileSync;
         axios.head = originalHead;
         console.warn = originalWarn;
     }
@@ -415,11 +455,15 @@ async function tests() {
         base.HTTPS_PROXY = 'http://old:proxy';
         base.http_proxy = 'http://old:proxy';
         base.https_proxy = 'http://old:proxy';
+        base.ALL_PROXY = 'http://old:proxy';
+        base.all_proxy = 'http://old:proxy';
         const cleaned = mod.buildChildEnv(null, base);
         assert.strictEqual(cleaned.HTTP_PROXY, undefined);
         assert.strictEqual(cleaned.HTTPS_PROXY, undefined);
         assert.strictEqual(cleaned.http_proxy, undefined);
         assert.strictEqual(cleaned.https_proxy, undefined);
+        assert.strictEqual(cleaned.ALL_PROXY, undefined);
+        assert.strictEqual(cleaned.all_proxy, undefined);
     }
 
     // buildChildEnv: valid parsed sets all four proxy env vars and clears old lowercase
