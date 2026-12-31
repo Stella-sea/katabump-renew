@@ -168,6 +168,7 @@ function buildFinalSummary(finalCode, finalResult, attempts, maxAttempts = attem
         maxAttempts,
         proxyAttempts,
         totalAttempts: attempts.length,
+        directFallback: attempts.some(attempt => attempt.proxy === 'direct') && proxyAttempts > 0,
         accounts,
         counts,
         proxyFailureType: proxyChallengeFailed
@@ -196,7 +197,9 @@ function formatFinalNotification(summary) {
         '',
         `代理尝试：${summary.proxyAttempts}/${summary.maxAttempts}`
     ];
-    if (summary.proxyAttempts === 0 && summary.totalAttempts > 0) {
+    if (summary.directFallback) {
+        lines.push('运行模式：代理失败后直连兜底');
+    } else if (summary.proxyAttempts === 0 && summary.totalAttempts > 0) {
         lines.push('运行模式：直连');
     }
     if (summary.proxyFailureType === 'turnstile_challenge') {
@@ -437,6 +440,8 @@ function buildChildEnv(parsed, baseEnv) {
         delete env.HTTPS_PROXY;
         delete env.http_proxy;
         delete env.https_proxy;
+        delete env.ALL_PROXY;
+        delete env.all_proxy;
         return env;
     }
     const proxyUrl = buildHttpProxy(parsed);
@@ -641,8 +646,7 @@ async function runActionRenew(candidate, attempt = 1, mihomo = null) {
 // ============================================================
 //  主流程
 // ============================================================
-async function reportDirectConnectivity() {
-    let result;
+async function probeDirectConnectivity() {
     try {
         const response = await axios.head(DASHBOARD_URL, {
             proxy: false,
@@ -650,19 +654,47 @@ async function reportDirectConnectivity() {
             maxRedirects: 0,
             validateStatus: () => true
         });
-        result = response.status >= 200 && response.status < 400
-            ? `直连可达（HTTP ${response.status}）`
-            : `直连收到 HTTP ${response.status}`;
+        const reachable = response.status >= 200 && response.status < 400;
+        return {
+            reachable,
+            message: reachable
+                ? `直连可达（HTTP ${response.status}）`
+                : `直连收到 HTTP ${response.status}`
+        };
     } catch (error) {
-        result = `直连失败（${error.code || '网络错误'}）`;
+        return {
+            reachable: false,
+            message: `直连失败（${error.code || '网络错误'}）`
+        };
     }
-
-    const message = `${result}。本轮未续期，请打开 ${DASHBOARD_URL} 确认到期时间并手动处理。`;
-    console.warn(`[proxy-runner] ${message}`);
-    return message;
 }
 
-async function runProxyWorkflow(attempts, mihomo = new MihomoController()) {
+async function runDirectFallback(attempts, mihomo, maxAttempts, actionRunner = runActionRenew) {
+    const direct = await probeDirectConnectivity();
+    if (!direct.reachable) {
+        const message = `${direct.message}。本轮未续期，请打开 ${DASHBOARD_URL} 确认到期时间并手动处理。`;
+        console.warn(`[proxy-runner] ${message}`);
+        return finalizeWorkflow(EXIT_CODE.NO_PROXY_AVAILABLE, {
+            status: 'no_proxy_available',
+            message,
+            accounts: []
+        }, attempts, maxAttempts);
+    }
+
+    console.log(`[proxy-runner] ${direct.message}，开始执行直连兜底续期流程`);
+    const attempt = attempts.length + 1;
+    const directResult = await actionRunner(null, attempt, mihomo);
+    const directRecord = makeAttemptRecord(attempt, null, directResult);
+    attempts.push(directRecord);
+    return finalizeWorkflow(
+        normalizeFinalCode(directResult.code),
+        directResult.actionResult || directRecord,
+        attempts,
+        maxAttempts
+    );
+}
+
+async function runProxyWorkflow(attempts, mihomo = new MihomoController(), actionRunner = runActionRenew) {
     console.log(`[proxy-runner] 启动代理轮换控制器`);
     console.log(`[proxy-runner] 代理冷却 ${CONFIG.COOLDOWN_HOURS}h`);
     console.log(`[proxy-runner] 退出码映射: SUCCESS=0 FATAL=1 PROXY_RETRY=42 NOT_READY=3 ALREADY_RENEWED=4 LOGIN_FAILED=5 NO_PROXY_AVAILABLE=6 RENEW_CAPTCHA_FAILED=43`);
@@ -699,7 +731,7 @@ async function runProxyWorkflow(attempts, mihomo = new MihomoController()) {
     console.log(`[proxy-runner] Mihomo 候选 ${mihomoCandidates.length} 条，Webshare 候选 ${webshareCandidates.length} 条，本轮最多检查 ${maxAttempts} 条`);
 
     if (!proxyResult.configured && mihomoCandidates.length === 0) {
-        const directResult = await runActionRenew(null, 1, mihomo);
+        const directResult = await actionRunner(null, 1, mihomo);
         const directRecord = makeAttemptRecord(1, null, directResult);
         attempts.push(directRecord);
         return finalizeWorkflow(
@@ -711,18 +743,14 @@ async function runProxyWorkflow(attempts, mihomo = new MihomoController()) {
     }
 
     if (proxyResult.configured && proxies.length === 0 && mihomoCandidates.length === 0) {
-        console.log('[proxy-runner] proxies.txt 存在但无有效代理，禁止静默直连');
-        return finalizeWorkflow(EXIT_CODE.NO_PROXY_AVAILABLE, {
-            status: 'no_proxy_available',
-            message: 'No valid proxy is configured',
-            accounts: []
-        }, attempts, maxAttempts);
+        console.log('[proxy-runner] proxies.txt 存在但无有效代理，检查直连兜底');
+        return runDirectFallback(attempts, mihomo, maxAttempts, actionRunner);
     }
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         console.log(`\n[proxy-runner] ===== 代理尝试 ${attempt}/${maxAttempts} =====`);
         const selection = candidates[attempt - 1];
-        const result = await runActionRenew(selection, attempt, mihomo);
+        const result = await actionRunner(selection, attempt, mihomo);
         const { code } = result;
         const attemptRecord = makeAttemptRecord(attempt, selection, result);
         attempts.push(attemptRecord);
@@ -746,12 +774,8 @@ async function runProxyWorkflow(attempts, mihomo = new MihomoController()) {
         return finalizeWorkflow(code, result.actionResult || attemptRecord, attempts, maxAttempts);
     }
 
-    console.log('[proxy-runner] 没有可用代理，检查面板直连状态');
-    return finalizeWorkflow(EXIT_CODE.NO_PROXY_AVAILABLE, {
-        status: 'no_proxy_available',
-        message: await reportDirectConnectivity(),
-        accounts: []
-    }, attempts, maxAttempts);
+    console.log('[proxy-runner] 没有可用代理，检查面板直连兜底');
+    return runDirectFallback(attempts, mihomo, maxAttempts, actionRunner);
 }
 
 async function main() {
@@ -803,6 +827,8 @@ module.exports = {
     makeAttemptRecord,
     buildFinalSummary,
     formatFinalNotification,
+    probeDirectConnectivity,
+    runDirectFallback,
     normalizeTimeoutMinutes,
     runChildWithTimeout,
     ACTION_TIMEOUT_MINUTES,

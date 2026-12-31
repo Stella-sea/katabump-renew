@@ -184,7 +184,7 @@ Proxy list downloaded. Lines: 10
 [代理] 目标页面响应：HTTP 200，分类=target_reachable
 ```
 
-预检分类包括 `target_reachable`、`target_server_error`、`proxy_auth_failed`、`upstream_gateway_error` 和 `transport_error`。只有后三者中的代理认证、网关或传输错误会触发代理轮换；普通目标服务器 5xx 不会被错误归因于代理。
+预检分类包括 `target_reachable`、`target_server_error`、`proxy_auth_failed`、`upstream_gateway_error` 和 `transport_error`。只有后三者中的代理认证、网关或传输错误会触发代理轮换；普通目标服务器 5xx 不会被错误归因于代理。代理候选全部失败或处于冷却状态时，脚本会先探测 KataBump 直连；直连可达就清除代理环境变量，继续执行同一个完整续期流程，只有直连也不可达时才结束本轮。
 
 ### 3. 多账号、超时和 Telegram
 
@@ -289,7 +289,7 @@ TG_CHAT_ID
 
 ### 1. `WEBSHARE_PROXY_LIST_URL is empty`
 
-说明你没有配置 Webshare 下载链接。脚本会不使用 Webshare 代理，继续直连运行。
+说明你没有配置 Webshare 下载链接。脚本会清除代理环境变量，继续直连运行。
 
 ### 2. `Proxy line format invalid`
 
